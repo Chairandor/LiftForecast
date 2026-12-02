@@ -385,6 +385,8 @@ private static final int FREIGHT_OPEN = 8 * 3600;
 private static final int FREIGHT_CLOSE = 14 * 3600;
 private String serviceWeekday;
 private boolean freightWasOpen;
+private TargetLine[] freightHallLines;
+private java.util.Random hallDecisionRandom;
 
 private static boolean freightIsOpen(String weekday, double campusSecond) {
     boolean businessDay = "MON".equals(weekday) || "TUE".equals(weekday) || "WED".equals(weekday)
@@ -643,6 +645,11 @@ private int currentPassengerAssignment(Student student) {
 }
 
 private void enterPublicRoute(Student student) {
+    if (student.originFloor >= 2) {
+        student.screenTravel = chooseAtPassengerSmallScreens(student);
+        if (student.screenTravel == TRAVEL_STAIRS) prepareScreenStairs(student);
+        return;
+    }
     if (!publicScreenDecisions || !inPublicScreenArea(student)) {
         student.screenTravel = currentPassengerAssignment(student);
         return;
@@ -657,6 +664,101 @@ private void enterPublicRoute(Student student) {
     if (student.screenTravel == TRAVEL_STAIRS) prepareScreenStairs(student);
 }
 
+
+private static final double HALL_READ_COST = 7.0;
+
+private static double smallScreenWait(LiftScreenFrame frame, int carIndex, int from) {
+    LiftScreenCar car = frame.car(carIndex);
+    boolean available = car.capacity > 0 && car.state != ElevatorState.FAILED
+        && (carIndex != 2 || frame.freightAcceptsAt(from));
+    PublicLiftCard observed = new PublicLiftCard(available, car.floor, car.direction, false,
+        car.occupancy, car.capacity > 0 && car.occupancy >= car.capacity, -1,
+        frame.approach(carIndex, from).peopleAhead, false);
+    return liftImpression(observed, from, true);
+}
+
+private static double hallLogistic(double value) {
+    return 1.0 / (1.0 + Math.exp(-value));
+}
+
+private static double smallScreenStairProbability(double elevatorCost, double stairCost, boolean hasSpace) {
+    double probability = hallLogistic((elevatorCost - stairCost) / 30.0 - Math.log(9.0));
+    return hasSpace ? probability * 0.35 : probability;
+}
+
+private static double smallScreenOtherHallProbability(double localWait, boolean hasSpace) {
+    double probability = 0.40 * hallLogistic((localWait - 55.0) / 16.0);
+    return hasSpace ? probability * 0.25 : probability;
+}
+
+private boolean chooseStairsFromSmallScreen(Student student, double localWait, boolean hasSpace) {
+    int travel = student.destinationFloor - student.originFloor;
+    if (travel == 0) return false;
+    int floorsToTravel = Math.abs(travel);
+    boolean up = travel > 0;
+    int bank = nearestStairBank(student);
+    TargetLine stair = up ? stairBottoms[student.originFloor][bank] : stairExits[student.originFloor][bank];
+    double stairCost = publicWalkTime(student, stair.getX(), stair.getY())
+        + (up ? 24.0 : 15.0) * floorsToTravel;
+    double elevatorCost = localWait + HALL_READ_COST + 4.0 * floorsToTravel;
+    return hallDecisionRandom.nextDouble() < smallScreenStairProbability(elevatorCost, stairCost, hasSpace);
+}
+
+private static boolean smallScreenCarHasSpace(LiftScreenCar car) {
+    return car.state != ElevatorState.FAILED && car.capacity > 0 && car.occupancy < car.capacity;
+}
+
+private int chooseAtPassengerSmallScreens(Student student) {
+    LiftScreenFrame frame = getLiftScreenFrame();
+    int from = student.originFloor + 1;
+    double a = smallScreenWait(frame, 0, from);
+    double b = smallScreenWait(frame, 1, from);
+    boolean hasSpace = smallScreenCarHasSpace(frame.car(0)) || smallScreenCarHasSpace(frame.car(1));
+    double best = Math.min(a, b);
+    if (chooseStairsFromSmallScreen(student, best, hasSpace)) return TRAVEL_STAIRS;
+    if (!student.changedHall && freightTripAllowed(student)
+            && hallDecisionRandom.nextDouble() < smallScreenOtherHallProbability(best, hasSpace)) {
+        return 2;
+    }
+    if (!Double.isFinite(best)) return currentPassengerAssignment(student);
+    return hallDecisionRandom.nextDouble() < hallLogistic((b - a) / 18.0) ? 0 : 1;
+}
+
+private int redirectFromFreightHall(Student student) {
+    student.changedHall = true;
+    student.screenTravel = -1;
+    return 2;
+}
+
+private int freightHallRouteExit(Student student) {
+    // Resolve one time per visit. The native selector may evaluate its exit twice.
+    if (student.freightHallExit > 0) return student.freightHallExit;
+    if (!freightTripAllowed(student)) {
+        student.freightHallExit = redirectFromFreightHall(student);
+        return student.freightHallExit;
+    }
+    LiftScreenFrame frame = getLiftScreenFrame();
+    int from = student.originFloor + 1;
+    LiftScreenCar car = frame.car(2);
+    if (car.state == ElevatorState.FAILED) {
+        student.freightHallExit = redirectFromFreightHall(student);
+    } else if (smallScreenCarHasSpace(car)) {
+        student.freightHallExit = 1;
+    } else {
+        double localWait = smallScreenWait(frame, 2, from);
+        if (chooseStairsFromSmallScreen(student, localWait, false)) {
+            prepareScreenStairs(student);
+            student.freightHallExit = student.destinationFloor < student.originFloor ? 3 : 4;
+        } else if (!student.changedHall
+                && hallDecisionRandom.nextDouble() < smallScreenOtherHallProbability(localWait, false)) {
+            student.freightHallExit = redirectFromFreightHall(student);
+        } else {
+            student.freightHallExit = 1;
+        }
+    }
+    return student.freightHallExit;
+}
+
 private int publicRideExit(Student student) {
     // PedSelectOutput asks for the route before the preceding block's onExit.
     // Resolve the choice once here so repeated evaluations use the same selection.
@@ -668,7 +770,10 @@ private int publicRideExit(Student student) {
         student.passengerCar = student.screenTravel;
         return 1;
     }
-    if (student.screenTravel == 2) return 2;
+    if (student.screenTravel == 2) {
+        student.changedHall = true;
+        return 2;
+    }
     return student.destinationFloor < student.originFloor ? 3 : 4;
 }
 
@@ -697,7 +802,7 @@ private int choosePublicTravel(Student student, int preferred, boolean reconside
     boolean urgent = student.courseSlot != null && !student.courseSlot.isEmpty() && student.destinationFloor < student.originFloor;
     double[] cost = new double[4];
     for (int i = 0; i < 3; i++) {
-        if (i == 2 && !freightTripAllowed(student)) {
+        if (i == 2 && (student.changedHall || !freightTripAllowed(student))) {
             cost[i] = Double.POSITIVE_INFINITY;
             continue;
         }
@@ -721,11 +826,11 @@ private int choosePublicTravel(Student student, int preferred, boolean reconside
 
 // Scores reproduce broad human preferences. They do not predict a boarding
 // count or a time that could be communicated to a resident.
-private static double liftImpression(PublicLiftCard card, int from, boolean freight) {
+private static double liftImpression(PublicLiftCard card, int from, boolean showsCarFloor) {
     if (!card.available) return Double.POSITIVE_INFINITY;
 
     double approach;
-    if (freight && card.floor > 0) {
+    if (showsCarFloor && card.floor > 0) {
         boolean movingAway = card.floor > from && card.direction == ElevatorDirection.ELEVATOR_DIRECTION_UP
             || card.floor < from && card.direction == ElevatorDirection.ELEVATOR_DIRECTION_DOWN;
         approach = Math.abs(card.floor - from) * 4.0 + (movingAway ? 14.0 : 0);
@@ -788,7 +893,8 @@ private void updateFreightService() {
         java.util.List<Student> pedestrians = new java.util.ArrayList<>(rideC.getPeds());
         for (Student student : pedestrians) {
             if (student.boardedAt >= 0 || liftC.getPeds().contains(student)) continue;
-            student.screenTravel = currentPassengerAssignment(student);
+            student.screenTravel = -1;
+            student.changedHall = true;
             student.changedWhileWaiting = true;
             releaseWaitingForSwitch(student);
             rideC.cancel(student);
@@ -988,6 +1094,7 @@ private boolean smallScreenFull(int carIndex) {
 entryLines = new TargetLine[] { entry1, entry2, entry3, entry4, entry5, entry6, entry7, entry8, entry9, entry10, entry11, entry12 };
 exitLines = new TargetLine[] { exit1, exit2, exit3, exit4, exit5, exit6, exit7, exit8, exit9, exit10, exit11, exit12 };
 passengerHallLines = new TargetLine[] { passengerHall1, passengerHall2, passengerHall3, passengerHall4, passengerHall5, passengerHall6, passengerHall7, passengerHall8, passengerHall9, passengerHall10, passengerHall11, passengerHall12 };
+freightHallLines = new TargetLine[] { freightHall1, null, freightHall3, freightHall4, freightHall5, freightHall6, freightHall7, freightHall8, freightHall9, freightHall10, freightHall11, freightHall12 };
 stairExits = new TargetLine[][] { { null, null }, { stairOutA2, stairOutB2 }, { stairOutA3, stairOutB3 }, { stairOutA4, stairOutB4 }, { stairOutA5, stairOutB5 }, { stairOutA6, stairOutB6 }, { stairOutA7, stairOutB7 }, { stairOutA8, stairOutB8 }, { stairOutA9, stairOutB9 }, { stairOutA10, stairOutB10 }, { stairOutA11, stairOutB11 }, { stairOutA12, stairOutB12 } };
 stairEntries = new TargetLine[][] { { stairInA1, stairInB1 }, { stairInA2, stairInB2 }, { stairInA3, stairInB3 }, { stairInA4, stairInB4 }, { stairInA5, stairInB5 }, { stairInA6, stairInB6 }, { stairInA7, stairInB7 }, { stairInA8, stairInB8 }, { stairInA9, stairInB9 }, { stairInA10, stairInB10 }, { stairInA11, stairInB11 }, { null, null } };
 stairBottoms = new TargetLine[][] { { stairBottomA1, stairBottomB1 }, { stairBottomA2, stairBottomB2 }, { stairBottomA3, stairBottomB3 }, { stairBottomA4, stairBottomB4 }, { stairBottomA5, stairBottomB5 }, { stairBottomA6, stairBottomB6 }, { stairBottomA7, stairBottomB7 }, { stairBottomA8, stairBottomB8 }, { stairBottomA9, stairBottomB9 }, { stairBottomA10, stairBottomB10 }, { stairBottomA11, stairBottomB11 }, { null, null } };
@@ -1625,8 +1732,8 @@ dashboard.navigateTo();]]></StartupCode>
           <Connector>
             <Id>1795510800207</Id>
             <Name><![CDATA[linkC1]]></Name>
-            <X>1130</X>
-            <Y>300</Y>
+            <X>1100</X>
+            <Y>252</Y>
             <Label>
               <X>10</X>
               <Y>0</Y>
@@ -1637,11 +1744,11 @@ dashboard.navigateTo();]]></StartupCode>
             <SourceEmbeddedObjectReference>
               <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
               <ClassName><![CDATA[Main]]></ClassName>
-              <ItemName><![CDATA[rideC]]></ItemName>
+              <ItemName><![CDATA[walkToFreightHall]]></ItemName>
             </SourceEmbeddedObjectReference>
             <SourceConnectableItemReference>
               <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
-              <ClassName><![CDATA[PedElevator]]></ClassName>
+              <ClassName><![CDATA[PedGoTo]]></ClassName>
               <ItemName><![CDATA[in]]></ItemName>
             </SourceConnectableItemReference>
             <TargetEmbeddedObjectReference>
@@ -1655,15 +1762,7 @@ dashboard.navigateTo();]]></StartupCode>
               <ItemName><![CDATA[out]]></ItemName>
             </TargetConnectableItemReference>
             <Points>
-              <Point>
-                <X>0</X>
-                <Y>0</Y>
-              </Point>
-              <Point>
-                <X>-80</X>
-                <Y>0</Y>
-              </Point>
-            </Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>-30</X><Y>0</Y></Point><Point><X>-30</X><Y>48</Y></Point><Point><X>-60</X><Y>48</Y></Point></Points>
           </Connector>
           <Connector>
             <Id>1795510800208</Id>
@@ -2136,7 +2235,7 @@ dashboard.navigateTo();]]></StartupCode>
             <Id>1795510801881</Id>
             <Name><![CDATA[publicToFreight]]></Name>
             <X>1100</X>
-            <Y>300</Y>
+            <Y>252</Y>
             <Label>
               <X>10</X>
               <Y>0</Y>
@@ -2147,11 +2246,11 @@ dashboard.navigateTo();]]></StartupCode>
             <SourceEmbeddedObjectReference>
               <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
               <ClassName><![CDATA[Main]]></ClassName>
-              <ItemName><![CDATA[rideC]]></ItemName>
+              <ItemName><![CDATA[walkToFreightHall]]></ItemName>
             </SourceEmbeddedObjectReference>
             <SourceConnectableItemReference>
               <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
-              <ClassName><![CDATA[PedElevator]]></ClassName>
+              <ClassName><![CDATA[PedGoTo]]></ClassName>
               <ItemName><![CDATA[in]]></ItemName>
             </SourceConnectableItemReference>
             <TargetEmbeddedObjectReference>
@@ -2165,7 +2264,7 @@ dashboard.navigateTo();]]></StartupCode>
               <ItemName><![CDATA[out2]]></ItemName>
             </TargetConnectableItemReference>
             <Points>
-              <Point><X>0</X><Y>0</Y></Point><Point><X>70</X><Y>0</Y></Point><Point><X>70</X><Y>-185</Y></Point><Point><X>140</X><Y>-185</Y></Point></Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>-10</X><Y>0</Y></Point><Point><X>-10</X><Y>-39</Y></Point><Point><X>170</X><Y>-39</Y></Point><Point><X>170</X><Y>-137</Y></Point><Point><X>140</X><Y>-137</Y></Point></Points>
           </Connector>
           <Connector>
             <Id>1795510801882</Id>
@@ -2381,7 +2480,7 @@ dashboard.navigateTo();]]></StartupCode>
             <Id>1795510801888</Id>
             <Name><![CDATA[changedToFreight]]></Name>
             <X>1100</X>
-            <Y>300</Y>
+            <Y>252</Y>
             <Label>
               <X>10</X>
               <Y>0</Y>
@@ -2392,11 +2491,11 @@ dashboard.navigateTo();]]></StartupCode>
             <SourceEmbeddedObjectReference>
               <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
               <ClassName><![CDATA[Main]]></ClassName>
-              <ItemName><![CDATA[rideC]]></ItemName>
+              <ItemName><![CDATA[walkToFreightHall]]></ItemName>
             </SourceEmbeddedObjectReference>
             <SourceConnectableItemReference>
               <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
-              <ClassName><![CDATA[PedElevator]]></ClassName>
+              <ClassName><![CDATA[PedGoTo]]></ClassName>
               <ItemName><![CDATA[in]]></ItemName>
             </SourceConnectableItemReference>
             <TargetEmbeddedObjectReference>
@@ -2410,7 +2509,7 @@ dashboard.navigateTo();]]></StartupCode>
               <ItemName><![CDATA[out2]]></ItemName>
             </TargetConnectableItemReference>
             <Points>
-              <Point><X>0</X><Y>0</Y></Point><Point><X>70</X><Y>0</Y></Point><Point><X>70</X><Y>15</Y></Point><Point><X>140</X><Y>15</Y></Point></Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>70</X><Y>0</Y></Point><Point><X>70</X><Y>63</Y></Point><Point><X>140</X><Y>63</Y></Point></Points>
           </Connector>
           <Connector>
             <Id>1795510801889</Id>
@@ -2621,6 +2720,181 @@ dashboard.navigateTo();]]></StartupCode>
             </TargetConnectableItemReference>
             <Points>
               <Point><X>0</X><Y>0</Y></Point><Point><X>-20</X><Y>0</Y></Point><Point><X>-20</X><Y>64</Y></Point><Point><X>370</X><Y>64</Y></Point><Point><X>370</X><Y>0</Y></Point><Point><X>340</X><Y>0</Y></Point></Points>
+          </Connector>
+          <Connector>
+            <Id>1795510802817</Id>
+            <Name><![CDATA[freightHallRead]]></Name>
+            <X>1240</X>
+            <Y>252</Y>
+            <Label>
+              <X>10</X>
+              <Y>0</Y>
+            </Label>
+            <PublicFlag>false</PublicFlag>
+            <PresentationFlag>true</PresentationFlag>
+            <ShowLabel>false</ShowLabel>
+            <SourceEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[chooseFreightRoute]]></ItemName>
+            </SourceEmbeddedObjectReference>
+            <SourceConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedSelectOutput]]></ClassName>
+              <ItemName><![CDATA[in]]></ItemName>
+            </SourceConnectableItemReference>
+            <TargetEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[walkToFreightHall]]></ItemName>
+            </TargetEmbeddedObjectReference>
+            <TargetConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedGoTo]]></ClassName>
+              <ItemName><![CDATA[out]]></ItemName>
+            </TargetConnectableItemReference>
+            <Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>-80</X><Y>0</Y></Point></Points>
+          </Connector>
+          <Connector>
+            <Id>1795510802818</Id>
+            <Name><![CDATA[freightHallBoard]]></Name>
+            <X>1100</X>
+            <Y>300</Y>
+            <Label>
+              <X>10</X>
+              <Y>0</Y>
+            </Label>
+            <PublicFlag>false</PublicFlag>
+            <PresentationFlag>true</PresentationFlag>
+            <ShowLabel>false</ShowLabel>
+            <SourceEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[rideC]]></ItemName>
+            </SourceEmbeddedObjectReference>
+            <SourceConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedElevator]]></ClassName>
+              <ItemName><![CDATA[in]]></ItemName>
+            </SourceConnectableItemReference>
+            <TargetEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[chooseFreightRoute]]></ItemName>
+            </TargetEmbeddedObjectReference>
+            <TargetConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedSelectOutput]]></ClassName>
+              <ItemName><![CDATA[out1]]></ItemName>
+            </TargetConnectableItemReference>
+            <Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>-10</X><Y>0</Y></Point><Point><X>-10</X><Y>-19</Y></Point><Point><X>215</X><Y>-19</Y></Point><Point><X>215</X><Y>-64</Y></Point><Point><X>200</X><Y>-64</Y></Point></Points>
+          </Connector>
+          <Connector>
+            <Id>1795510802819</Id>
+            <Name><![CDATA[freightHallToPassenger]]></Name>
+            <X>1080</X>
+            <Y>150</Y>
+            <Label>
+              <X>10</X>
+              <Y>0</Y>
+            </Label>
+            <PublicFlag>false</PublicFlag>
+            <PresentationFlag>true</PresentationFlag>
+            <ShowLabel>false</ShowLabel>
+            <SourceEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[walkToPassengerHall]]></ItemName>
+            </SourceEmbeddedObjectReference>
+            <SourceConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedGoTo]]></ClassName>
+              <ItemName><![CDATA[in]]></ItemName>
+            </SourceConnectableItemReference>
+            <TargetEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[chooseFreightRoute]]></ItemName>
+            </TargetEmbeddedObjectReference>
+            <TargetConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedSelectOutput]]></ClassName>
+              <ItemName><![CDATA[out2]]></ItemName>
+            </TargetConnectableItemReference>
+            <Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>20</X><Y>0</Y></Point><Point><X>20</X><Y>41</Y></Point><Point><X>240</X><Y>41</Y></Point><Point><X>240</X><Y>102</Y></Point><Point><X>220</X><Y>102</Y></Point></Points>
+          </Connector>
+          <Connector>
+            <Id>1795510802820</Id>
+            <Name><![CDATA[freightHallToStairsDown]]></Name>
+            <X>1100</X>
+            <Y>430</Y>
+            <Label>
+              <X>10</X>
+              <Y>0</Y>
+            </Label>
+            <PublicFlag>false</PublicFlag>
+            <PresentationFlag>true</PresentationFlag>
+            <ShowLabel>false</ShowLabel>
+            <SourceEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[enterLowerFlight]]></ItemName>
+            </SourceEmbeddedObjectReference>
+            <SourceConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedChangeLevel]]></ClassName>
+              <ItemName><![CDATA[in]]></ItemName>
+            </SourceConnectableItemReference>
+            <TargetEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[chooseFreightRoute]]></ItemName>
+            </TargetEmbeddedObjectReference>
+            <TargetConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedSelectOutput]]></ClassName>
+              <ItemName><![CDATA[out3]]></ItemName>
+            </TargetConnectableItemReference>
+            <Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>-20</X><Y>0</Y></Point><Point><X>-50</X><Y>0</Y></Point><Point><X>-50</X><Y>-46</Y></Point><Point><X>230</X><Y>-46</Y></Point><Point><X>230</X><Y>-162</Y></Point><Point><X>200</X><Y>-162</Y></Point></Points>
+          </Connector>
+          <Connector>
+            <Id>1795510802821</Id>
+            <Name><![CDATA[freightHallToStairsUp]]></Name>
+            <X>1080</X>
+            <Y>566</Y>
+            <Label>
+              <X>10</X>
+              <Y>0</Y>
+            </Label>
+            <PublicFlag>false</PublicFlag>
+            <PresentationFlag>true</PresentationFlag>
+            <ShowLabel>false</ShowLabel>
+            <SourceEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[approachUpperFlight]]></ItemName>
+            </SourceEmbeddedObjectReference>
+            <SourceConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedGoTo]]></ClassName>
+              <ItemName><![CDATA[in]]></ItemName>
+            </SourceConnectableItemReference>
+            <TargetEmbeddedObjectReference>
+              <PackageName><![CDATA[dorm_campus_lift_guide]]></PackageName>
+              <ClassName><![CDATA[Main]]></ClassName>
+              <ItemName><![CDATA[chooseFreightRoute]]></ItemName>
+            </TargetEmbeddedObjectReference>
+            <TargetConnectableItemReference>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedSelectOutput]]></ClassName>
+              <ItemName><![CDATA[out4]]></ItemName>
+            </TargetConnectableItemReference>
+            <Points>
+              <Point><X>0</X><Y>0</Y></Point><Point><X>0</X><Y>0</Y></Point><Point><X>-40</X><Y>0</Y></Point><Point><X>-40</X><Y>-173</Y></Point><Point><X>260</X><Y>-173</Y></Point><Point><X>260</X><Y>-286</Y></Point><Point><X>220</X><Y>-286</Y></Point></Points>
           </Connector>
           </Connectors>
         <Functions>
@@ -2855,6 +3129,7 @@ student.activeLift = student.passengerCar;]]></Body>
     idleTripChance = share(config[3]);
     demand = buildDemand(DEMAND_DIR, weekday, 0, CAMPUS_DAY_MINUTES, seed, freightChoice, share(config[4]));
     residentRandom = new java.util.Random(seed ^ 0x4652454554494D45L);
+    hallDecisionRandom = new java.util.Random(seed ^ 0x4C49465448414C4CL);
     residents = initializeResidents(DEMAND_DIR, demand, residentRandom);
     java.nio.file.Files.writeString(DEMAND_DIR.resolve("planned_" + weekday + ".csv"),
         demandCsv(demand, 0, weekday), java.nio.charset.StandardCharsets.UTF_8);
@@ -2881,10 +3156,7 @@ for (ResidentState resident : residents.values()) {
     DormTrip trip = resident.decide(campusNow, idleTripChance, freightChoice, residentRandom);
     if (trip == null) continue;
     if (!trip.leisure) nextTrip++;
-    if (publicScreenDecisions && trip.fromFloor <= 2) {
-        pendingPassenger.addLast(trip);
-        arrivalsA.inject();
-    } else if (trip.stairBank >= 0) {
+    if (trip.stairBank >= 0) {
         pendingStairs.addLast(trip);
         arrivalsStairs.inject();
     } else if (trip.freight && freightTripAllowed(serviceWeekday, campusNow, trip.fromFloor, trip.toFloor)) {
@@ -5419,6 +5691,221 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
 						<Parameter>
 							<Name><![CDATA[exitNumber]]></Name>
 						</Parameter>
+						<Parameter>
+							<Name><![CDATA[onEnter]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[onExit1]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[onExit2]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[onExit3]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[onExit4]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[onExit5]]></Name>
+						</Parameter>
+					</Parameters>
+					<ReplicationFlag>false</ReplicationFlag>
+					<Replication Class="CodeValue">
+						<Code><![CDATA[100]]></Code>
+					</Replication>
+					<CollectionType>ARRAY_LIST_BASED</CollectionType>
+					<InitialLocationType>AT_ANIMATION_POSITION</InitialLocationType>
+					<XCode Class="CodeValue">
+						<Code><![CDATA[0]]></Code>
+					</XCode>
+					<YCode Class="CodeValue">
+						<Code><![CDATA[0]]></Code>
+					</YCode>
+					<ZCode Class="CodeValue">
+						<Code><![CDATA[0]]></Code>
+					</ZCode>
+					<ColumnCode Class="CodeValue">
+						<Code><![CDATA[0]]></Code>
+					</ColumnCode>
+					<RowCode Class="CodeValue">
+						<Code><![CDATA[0]]></Code>
+					</RowCode>
+					<LatitudeCode Class="CodeValue">
+						<Code><![CDATA[0]]></Code>
+					</LatitudeCode>
+					<LongitudeCode Class="CodeValue">
+						<Code><![CDATA[0]]></Code>
+					</LongitudeCode>
+					<LocationNameCode Class="CodeValue">
+						<Code><![CDATA[""]]></Code>
+					</LocationNameCode>
+					<InitializationType>SPECIFIED_NUMBER</InitializationType>
+					<InitializationDatabaseTableQuery>
+						<TableReference>
+						</TableReference>
+					</InitializationDatabaseTableQuery>
+					<InitializationDatabaseType>ONE_AGENT_PER_DATABASE_RECORD</InitializationDatabaseType>
+					<QuantityColumn>
+					</QuantityColumn>
+				</EmbeddedObject>
+				<EmbeddedObject>
+            <Id>1795510802815</Id>
+            <Name><![CDATA[walkToFreightHall]]></Name>
+            <X>1130</X>
+            <Y>252</Y>
+            <Label>
+              <X>-10</X>
+              <Y>-20</Y>
+            </Label>
+            <PublicFlag>false</PublicFlag>
+            <PresentationFlag>true</PresentationFlag>
+            <ShowLabel>true</ShowLabel>
+            <ActiveObjectClass>
+              <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+              <ClassName><![CDATA[PedGoTo]]></ClassName>
+            </ActiveObjectClass>
+            <GenericParameterSubstitute>
+              <GenericParameterSubstituteReference>
+                <PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+                <ClassName><![CDATA[PedGoTo]]></ClassName>
+                <ItemName><![CDATA[1412464601103]]></ItemName>
+              </GenericParameterSubstituteReference>
+            </GenericParameterSubstitute>
+            <Parameters>
+              <Parameter>
+                <Name><![CDATA[mode]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[locationType]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[locationLine]]></Name>
+                <Value Class="CodeValue"><Code><![CDATA[freightHallLines[ped.originFloor]]]></Code></Value></Parameter>
+              <Parameter>
+                <Name><![CDATA[locationX]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[locationY]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[locationNode]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[route]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[walkInReverseDirection]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[reachTolerance]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[onEnter]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[onExit]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[onCancel]]></Name>
+              </Parameter>
+              <Parameter>
+                <Name><![CDATA[onRemove]]></Name>
+              </Parameter>
+            </Parameters>
+            <ReplicationFlag>false</ReplicationFlag>
+            <Replication Class="CodeValue">
+              <Code><![CDATA[100]]></Code>
+            </Replication>
+            <CollectionType>ARRAY_LIST_BASED</CollectionType>
+            <InitialLocationType>XYZ</InitialLocationType>
+            <XCode Class="CodeValue">
+              <Code><![CDATA[0]]></Code>
+            </XCode>
+            <YCode Class="CodeValue">
+              <Code><![CDATA[0]]></Code>
+            </YCode>
+            <ZCode Class="CodeValue">
+              <Code><![CDATA[0]]></Code>
+            </ZCode>
+            <ColumnCode Class="CodeValue">
+              <Code><![CDATA[0]]></Code>
+            </ColumnCode>
+            <RowCode Class="CodeValue">
+              <Code><![CDATA[0]]></Code>
+            </RowCode>
+            <LocationNameCode Class="CodeValue">
+              <Code><![CDATA[""]]></Code>
+            </LocationNameCode>
+            <InitializationType>SPECIFIED_NUMBER</InitializationType>
+            <InitializationDatabaseTableQuery>
+              <TableReference/>
+            </InitializationDatabaseTableQuery>
+            <InitializationDatabaseType>ONE_AGENT_PER_DATABASE_RECORD</InitializationDatabaseType>
+            <QuantityColumn/>
+          </EmbeddedObject>
+          <EmbeddedObject>
+					<Id>1795510802816</Id>
+					<Name><![CDATA[chooseFreightRoute]]></Name>
+					<X>1270</X><Y>252</Y>
+					<Label><X>-40</X><Y>-30</Y></Label>
+					<PublicFlag>false</PublicFlag>
+					<PresentationFlag>true</PresentationFlag>
+					<ShowLabel>true</ShowLabel>
+					<ActiveObjectClass>
+						<PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+						<ClassName><![CDATA[PedSelectOutput]]></ClassName>
+					</ActiveObjectClass>
+					<GenericParameterSubstitute>
+						<GenericParameterSubstituteReference>
+							<PackageName><![CDATA[com.anylogic.libraries.pedestrian]]></PackageName>
+							<ClassName><![CDATA[PedSelectOutput]]></ClassName>
+							<ItemName><![CDATA[1412464601215]]></ItemName>
+						</GenericParameterSubstituteReference>
+					</GenericParameterSubstitute>
+					<Parameters>
+						<Parameter>
+							<Name><![CDATA[type]]></Name>
+							<Value Class="CodeValue">
+								<Code><![CDATA[self.TYPE_EXIT_NUMBER]]></Code>
+							</Value>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[condition1]]></Name>
+							<Value Class="CodeValue"><Code><![CDATA[false]]></Code></Value></Parameter>
+						<Parameter>
+							<Name><![CDATA[condition2]]></Name>
+							<Value Class="CodeValue"><Code><![CDATA[false]]></Code></Value></Parameter>
+						<Parameter>
+							<Name><![CDATA[condition3]]></Name>
+							<Value Class="CodeValue">
+								<Code><![CDATA[false]]></Code>
+							</Value>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[condition4]]></Name>
+							<Value Class="CodeValue">
+								<Code><![CDATA[false]]></Code>
+							</Value>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[probability1]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[probability2]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[probability3]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[probability4]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[probability5]]></Name>
+						</Parameter>
+						<Parameter>
+							<Name><![CDATA[exitNumber]]></Name>
+						<Value Class="CodeValue"><Code><![CDATA[freightHallRouteExit(ped)]]></Code></Value></Parameter>
 						<Parameter>
 							<Name><![CDATA[onEnter]]></Name>
 						</Parameter>
@@ -8583,1120 +9070,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
               <Rectangle><Id>1795510801944</Id><Name><![CDATA[hall1ScreenLocation]]></Name><X>153</X><Y>330</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_2D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>0</ZHeight><LineWidth>1</LineWidth><LineColor>-12757150</LineColor><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>133</Width><Height>21</Height><Rotation>0</Rotation><FillColor>-15523022</FillColor><FillMaterial>null</FillMaterial></Rectangle><Text><Id>1795510801945</Id><Name><![CDATA[hall1ScreenLocationText]]></Name><X>164</X><Y>332</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_2D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><Rotation>0</Rotation><Color>-6691385</Color><Text><![CDATA[梯先知大屏]]></Text><Font><Name>Microsoft YaHei</Name><Size>10</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Rectangle><Id>1795510801946</Id><Name><![CDATA[hall1ScreenHousing]]></Name><X>146</X><Y>329</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>8</Z><ZHeight>52</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>143</Width><Height>3</Height><Rotation>0</Rotation><FillColor>-15853277</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801947</Id><Name><![CDATA[hall1ScreenFace]]></Name><X>149</X><Y>332</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>11</Z><ZHeight>46</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>137</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-15523022</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801948</Id><Name><![CDATA[hall1ScreenViewA]]></Name><X>153</X><Y>333</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>27</Z><ZHeight>23</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-15720149</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801949</Id><Name><![CDATA[hall1ScreenLineA]]></Name><X>153</X><Y>334</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>50</Z><ZHeight>1</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-12757150</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801950</Id><Name><![CDATA[hall1ScreenViewB]]></Name><X>220</X><Y>333</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>27</Z><ZHeight>23</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-15720149</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801951</Id><Name><![CDATA[hall1ScreenLineB]]></Name><X>220</X><Y>334</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>50</Z><ZHeight>1</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-12757150</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801952</Id><Name><![CDATA[hall1ScreenFreight]]></Name><X>153</X><Y>333</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>14</Z><ZHeight>10</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>130</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-14600378</FillColor><FillMaterial>null</FillMaterial></Rectangle><Text><Id>1795510801953</Id><Name><![CDATA[hall1ScreenTitleA]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>51</Z><Rotation>0</Rotation><Color>-6691385</Color><Text><![CDATA[A]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801954</Id><Name><![CDATA[hall1ScreenTitleB]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>51</Z><Rotation>0</Rotation><Color>-6691385</Color><Text><![CDATA[B]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801955</Id><Name><![CDATA[hall1ScreenAheadA]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>23</Z><Rotation>0</Rotation><Color>-4336943</Color><Text><![CDATA[—]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801956</Id><Name><![CDATA[hall1ScreenAheadB]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>23</Z><Rotation>0</Rotation><Color>-4336943</Color><Text><![CDATA[—]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801957</Id><Name><![CDATA[hall1ScreenFreightText]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>13</Z><Rotation>0</Rotation><Color>-666480</Color><Text><![CDATA[C]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Rectangle><Id>1795510801958</Id><Name><![CDATA[hall1ScreenDot00]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801959</Id><Name><![CDATA[hall1ScreenDot01]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801960</Id><Name><![CDATA[hall1ScreenDot02]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801961</Id><Name><![CDATA[hall1ScreenDot03]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801962</Id><Name><![CDATA[hall1ScreenDot04]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801963</Id><Name><![CDATA[hall1ScreenDot05]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801964</Id><Name><![CDATA[hall1ScreenDot06]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801965</Id><Name><![CDATA[hall1ScreenDot07]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801966</Id><Name><![CDATA[hall1ScreenDot08]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801967</Id><Name><![CDATA[hall1ScreenDot09]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801968</Id><Name><![CDATA[hall1ScreenDot10]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801969</Id><Name><![CDATA[hall1ScreenDot11]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801970</Id><Name><![CDATA[hall1ScreenDot12]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801971</Id><Name><![CDATA[hall1ScreenDot13]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801972</Id><Name><![CDATA[hall1ScreenDot14]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801973</Id><Name><![CDATA[hall1ScreenDot15]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801974</Id><Name><![CDATA[hall1ScreenDot16]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801975</Id><Name><![CDATA[hall1ScreenDot17]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801976</Id><Name><![CDATA[hall1ScreenDot18]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801977</Id><Name><![CDATA[hall1ScreenDot19]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle>
-              <Rectangle>
-                <Id>1795510802012</Id>
-                <Name><![CDATA[liftScreenPanelA1]]></Name>
-                <X>24</X>
-                <Y>584</Y>
+              <TargetLine>
+                <Id>1795510802804</Id>
+                <Name><![CDATA[freightHall1]]></Name>
+                <X>465</X>
+                <Y>270</Y>
                 <Label>
                   <X>10</X>
-                  <Y>10</Y>
+                  <Y>0</Y>
                 </Label>
                 <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
+                <PresentationFlag>false</PresentationFlag>
                 <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
                 <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor>-12426886</LineColor>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>276</Width>
-                <Height>64</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Rectangle>
-                <Id>1795510802013</Id>
-                <Name><![CDATA[liftScreenRuleA1]]></Name>
-                <X>34</X>
-                <Y>609</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>256</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-13152664</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802014</Id>
-                <Name><![CDATA[liftScreenHeaderA1]]></Name>
-                <X>36</X>
-                <Y>587</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>电梯 A</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>14</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>LEFT</Alignment>
-              <TextCode><![CDATA["电梯 " + smallScreenHeader(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802015</Id>
-                <Name><![CDATA[liftScreenLoadTitleA1]]></Name>
-                <X>70</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>轿厢人数</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802016</Id>
-                <Name><![CDATA[liftScreenLoadValueA1]]></Name>
-                <X>70</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenLoad(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802017</Id>
-                <Name><![CDATA[liftScreenCrowdTitleA1]]></Name>
-                <X>162</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>拥挤程度</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802018</Id>
-                <Name><![CDATA[liftScreenCrowdValueA1]]></Name>
-                <X>162</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenCrowd(0)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(0)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802019</Id>
-                <Name><![CDATA[liftScreenAheadTitleA1]]></Name>
-                <X>254</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text><![CDATA[前方候梯]]></Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802020</Id>
-                <Name><![CDATA[liftScreenAheadValueA1]]></Name>
-                <X>254</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead(0, 1)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802021</Id>
-                <Name><![CDATA[liftScreenPanel3DA1]]></Name>
-                <X>148.0</X>
-                <Y>249</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>44</Z>
-                <ZHeight>24</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>64</Width>
-                <Height>4</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802022</Id>
-                <Name><![CDATA[liftScreenHeader3DA1]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>A</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenHeader(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802023</Id>
-                <Name><![CDATA[liftScreenLoad3DA1]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>58</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>轿厢 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["轿厢  " + smallScreenLoad(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802024</Id>
-                <Name><![CDATA[liftScreenCrowd3DA1]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>52</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>拥挤 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["拥挤  " + smallScreenCrowd(0)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(0)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802025</Id>
-                <Name><![CDATA[liftScreenAhead3DA1]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>46</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>前方 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead3D(0, 1)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802026</Id>
-                <Name><![CDATA[liftScreenStopLampA1]]></Name>
-                <X>186</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802027</Id>
-                <Name><![CDATA[liftScreenStopLegendA1]]></Name>
-                <X>210.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802028</Id>
-                <Name><![CDATA[liftScreenStopLamp3DA1]]></Name>
-                <X>149.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802029</Id>
-                <Name><![CDATA[liftScreenStopLegend3DA1]]></Name>
-                <X>157.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802030</Id>
-                <Name><![CDATA[liftScreenFullLampA1]]></Name>
-                <X>238</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802031</Id>
-                <Name><![CDATA[liftScreenFullLegendA1]]></Name>
-                <X>262.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802032</Id>
-                <Name><![CDATA[liftScreenFullLamp3DA1]]></Name>
-                <X>195.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802033</Id>
-                <Name><![CDATA[liftScreenFullLegend3DA1]]></Name>
-                <X>203.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802034</Id>
-                <Name><![CDATA[liftScreenPanelB1]]></Name>
-                <X>312</X>
-                <Y>584</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor>-12426886</LineColor>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>276</Width>
-                <Height>64</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Rectangle>
-                <Id>1795510802035</Id>
-                <Name><![CDATA[liftScreenRuleB1]]></Name>
-                <X>322</X>
-                <Y>609</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>256</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-13152664</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802036</Id>
-                <Name><![CDATA[liftScreenHeaderB1]]></Name>
-                <X>324</X>
-                <Y>587</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>电梯 B</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>14</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>LEFT</Alignment>
-              <TextCode><![CDATA["电梯 " + smallScreenHeader(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802037</Id>
-                <Name><![CDATA[liftScreenLoadTitleB1]]></Name>
-                <X>358</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>轿厢人数</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802038</Id>
-                <Name><![CDATA[liftScreenLoadValueB1]]></Name>
-                <X>358</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenLoad(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802039</Id>
-                <Name><![CDATA[liftScreenCrowdTitleB1]]></Name>
-                <X>450</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>拥挤程度</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802040</Id>
-                <Name><![CDATA[liftScreenCrowdValueB1]]></Name>
-                <X>450</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenCrowd(1)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(1)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802041</Id>
-                <Name><![CDATA[liftScreenAheadTitleB1]]></Name>
-                <X>542</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text><![CDATA[前方候梯]]></Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802042</Id>
-                <Name><![CDATA[liftScreenAheadValueB1]]></Name>
-                <X>542</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead(1, 1)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802043</Id>
-                <Name><![CDATA[liftScreenPanel3DB1]]></Name>
-                <X>226.0</X>
-                <Y>249</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>44</Z>
-                <ZHeight>24</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>64</Width>
-                <Height>4</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802044</Id>
-                <Name><![CDATA[liftScreenHeader3DB1]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>B</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenHeader(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802045</Id>
-                <Name><![CDATA[liftScreenLoad3DB1]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>58</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>轿厢 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["轿厢  " + smallScreenLoad(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802046</Id>
-                <Name><![CDATA[liftScreenCrowd3DB1]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>52</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>拥挤 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["拥挤  " + smallScreenCrowd(1)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(1)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802047</Id>
-                <Name><![CDATA[liftScreenAhead3DB1]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>46</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>前方 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead3D(1, 1)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802048</Id>
-                <Name><![CDATA[liftScreenStopLampB1]]></Name>
-                <X>474</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802049</Id>
-                <Name><![CDATA[liftScreenStopLegendB1]]></Name>
-                <X>498.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802050</Id>
-                <Name><![CDATA[liftScreenStopLamp3DB1]]></Name>
-                <X>227.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802051</Id>
-                <Name><![CDATA[liftScreenStopLegend3DB1]]></Name>
-                <X>235.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802052</Id>
-                <Name><![CDATA[liftScreenFullLampB1]]></Name>
-                <X>526</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802053</Id>
-                <Name><![CDATA[liftScreenFullLegendB1]]></Name>
-                <X>550.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802054</Id>
-                <Name><![CDATA[liftScreenFullLamp3DB1]]></Name>
-                <X>273.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802055</Id>
-                <Name><![CDATA[liftScreenFullLegend3DB1]]></Name>
-                <X>281.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802056</Id>
                 <Name><![CDATA[liftScreenPanelC1]]></Name>
@@ -13230,1120 +12629,6 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
               <Rectangle><Id>1795510801978</Id><Name><![CDATA[hall2ScreenLocation]]></Name><X>153</X><Y>330</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_2D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>0</ZHeight><LineWidth>1</LineWidth><LineColor>-12757150</LineColor><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>133</Width><Height>21</Height><Rotation>0</Rotation><FillColor>-15523022</FillColor><FillMaterial>null</FillMaterial></Rectangle><Text><Id>1795510801979</Id><Name><![CDATA[hall2ScreenLocationText]]></Name><X>164</X><Y>332</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_2D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><Rotation>0</Rotation><Color>-6691385</Color><Text><![CDATA[梯先知大屏]]></Text><Font><Name>Microsoft YaHei</Name><Size>10</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Rectangle><Id>1795510801980</Id><Name><![CDATA[hall2ScreenHousing]]></Name><X>146</X><Y>329</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>8</Z><ZHeight>52</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>143</Width><Height>3</Height><Rotation>0</Rotation><FillColor>-15853277</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801981</Id><Name><![CDATA[hall2ScreenFace]]></Name><X>149</X><Y>332</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>11</Z><ZHeight>46</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>137</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-15523022</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801982</Id><Name><![CDATA[hall2ScreenViewA]]></Name><X>153</X><Y>333</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>27</Z><ZHeight>23</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-15720149</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801983</Id><Name><![CDATA[hall2ScreenLineA]]></Name><X>153</X><Y>334</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>50</Z><ZHeight>1</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-12757150</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801984</Id><Name><![CDATA[hall2ScreenViewB]]></Name><X>220</X><Y>333</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>27</Z><ZHeight>23</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-15720149</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801985</Id><Name><![CDATA[hall2ScreenLineB]]></Name><X>220</X><Y>334</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>50</Z><ZHeight>1</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>63</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-12757150</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801986</Id><Name><![CDATA[hall2ScreenFreight]]></Name><X>153</X><Y>333</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>14</Z><ZHeight>10</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>130</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-14600378</FillColor><FillMaterial>null</FillMaterial></Rectangle><Text><Id>1795510801987</Id><Name><![CDATA[hall2ScreenTitleA]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>51</Z><Rotation>0</Rotation><Color>-6691385</Color><Text><![CDATA[A]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801988</Id><Name><![CDATA[hall2ScreenTitleB]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>51</Z><Rotation>0</Rotation><Color>-6691385</Color><Text><![CDATA[B]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801989</Id><Name><![CDATA[hall2ScreenAheadA]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>23</Z><Rotation>0</Rotation><Color>-4336943</Color><Text><![CDATA[—]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801990</Id><Name><![CDATA[hall2ScreenAheadB]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>23</Z><Rotation>0</Rotation><Color>-4336943</Color><Text><![CDATA[—]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Text><Id>1795510801991</Id><Name><![CDATA[hall2ScreenFreightText]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>13</Z><Rotation>0</Rotation><Color>-666480</Color><Text><![CDATA[C]]></Text><Font><Name>Microsoft YaHei</Name><Size>4</Size><Style>1</Style></Font><Alignment>LEFT</Alignment></Text><Rectangle><Id>1795510801992</Id><Name><![CDATA[hall2ScreenDot00]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801993</Id><Name><![CDATA[hall2ScreenDot01]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801994</Id><Name><![CDATA[hall2ScreenDot02]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801995</Id><Name><![CDATA[hall2ScreenDot03]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801996</Id><Name><![CDATA[hall2ScreenDot04]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801997</Id><Name><![CDATA[hall2ScreenDot05]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801998</Id><Name><![CDATA[hall2ScreenDot06]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510801999</Id><Name><![CDATA[hall2ScreenDot07]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802000</Id><Name><![CDATA[hall2ScreenDot08]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802001</Id><Name><![CDATA[hall2ScreenDot09]]></Name><X>153</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802002</Id><Name><![CDATA[hall2ScreenDot10]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802003</Id><Name><![CDATA[hall2ScreenDot11]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802004</Id><Name><![CDATA[hall2ScreenDot12]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802005</Id><Name><![CDATA[hall2ScreenDot13]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802006</Id><Name><![CDATA[hall2ScreenDot14]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802007</Id><Name><![CDATA[hall2ScreenDot15]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802008</Id><Name><![CDATA[hall2ScreenDot16]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802009</Id><Name><![CDATA[hall2ScreenDot17]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802010</Id><Name><![CDATA[hall2ScreenDot18]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle><Rectangle><Id>1795510802011</Id><Name><![CDATA[hall2ScreenDot19]]></Name><X>220</X><Y>335</Y><Label><X>10</X><Y>-10</Y></Label><PublicFlag>true</PublicFlag><PresentationFlag>true</PresentationFlag><ShowLabel>false</ShowLabel><DrawMode>SHAPE_DRAW_3D</DrawMode><EmbeddedIcon>false</EmbeddedIcon><Z>0</Z><ZHeight>3</ZHeight><LineWidth>1</LineWidth><LineColor/><LineMaterial>null</LineMaterial><LineStyle>SOLID</LineStyle><Width>3</Width><Height>1</Height><Rotation>0</Rotation><FillColor>-6691385</FillColor><FillMaterial>null</FillMaterial></Rectangle>
-              <Rectangle>
-                <Id>1795510802078</Id>
-                <Name><![CDATA[liftScreenPanelA2]]></Name>
-                <X>24</X>
-                <Y>584</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor>-12426886</LineColor>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>276</Width>
-                <Height>64</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Rectangle>
-                <Id>1795510802079</Id>
-                <Name><![CDATA[liftScreenRuleA2]]></Name>
-                <X>34</X>
-                <Y>609</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>256</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-13152664</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802080</Id>
-                <Name><![CDATA[liftScreenHeaderA2]]></Name>
-                <X>36</X>
-                <Y>587</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>电梯 A</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>14</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>LEFT</Alignment>
-              <TextCode><![CDATA["电梯 " + smallScreenHeader(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802081</Id>
-                <Name><![CDATA[liftScreenLoadTitleA2]]></Name>
-                <X>70</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>轿厢人数</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802082</Id>
-                <Name><![CDATA[liftScreenLoadValueA2]]></Name>
-                <X>70</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenLoad(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802083</Id>
-                <Name><![CDATA[liftScreenCrowdTitleA2]]></Name>
-                <X>162</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>拥挤程度</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802084</Id>
-                <Name><![CDATA[liftScreenCrowdValueA2]]></Name>
-                <X>162</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenCrowd(0)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(0)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802085</Id>
-                <Name><![CDATA[liftScreenAheadTitleA2]]></Name>
-                <X>254</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text><![CDATA[前方候梯]]></Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802086</Id>
-                <Name><![CDATA[liftScreenAheadValueA2]]></Name>
-                <X>254</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead(0, 2)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802087</Id>
-                <Name><![CDATA[liftScreenPanel3DA2]]></Name>
-                <X>148.0</X>
-                <Y>249</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>44</Z>
-                <ZHeight>24</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>64</Width>
-                <Height>4</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802088</Id>
-                <Name><![CDATA[liftScreenHeader3DA2]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>A</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenHeader(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802089</Id>
-                <Name><![CDATA[liftScreenLoad3DA2]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>58</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>轿厢 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["轿厢  " + smallScreenLoad(0)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802090</Id>
-                <Name><![CDATA[liftScreenCrowd3DA2]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>52</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>拥挤 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["拥挤  " + smallScreenCrowd(0)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(0)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802091</Id>
-                <Name><![CDATA[liftScreenAhead3DA2]]></Name>
-                <X>180.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>46</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>前方 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead3D(0, 2)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802092</Id>
-                <Name><![CDATA[liftScreenStopLampA2]]></Name>
-                <X>186</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802093</Id>
-                <Name><![CDATA[liftScreenStopLegendA2]]></Name>
-                <X>210.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802094</Id>
-                <Name><![CDATA[liftScreenStopLamp3DA2]]></Name>
-                <X>149.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802095</Id>
-                <Name><![CDATA[liftScreenStopLegend3DA2]]></Name>
-                <X>157.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802096</Id>
-                <Name><![CDATA[liftScreenFullLampA2]]></Name>
-                <X>238</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802097</Id>
-                <Name><![CDATA[liftScreenFullLegendA2]]></Name>
-                <X>262.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802098</Id>
-                <Name><![CDATA[liftScreenFullLamp3DA2]]></Name>
-                <X>195.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802099</Id>
-                <Name><![CDATA[liftScreenFullLegend3DA2]]></Name>
-                <X>203.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(0) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802100</Id>
-                <Name><![CDATA[liftScreenPanelB2]]></Name>
-                <X>312</X>
-                <Y>584</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor>-12426886</LineColor>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>276</Width>
-                <Height>64</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Rectangle>
-                <Id>1795510802101</Id>
-                <Name><![CDATA[liftScreenRuleB2]]></Name>
-                <X>322</X>
-                <Y>609</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>256</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-13152664</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802102</Id>
-                <Name><![CDATA[liftScreenHeaderB2]]></Name>
-                <X>324</X>
-                <Y>587</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>电梯 B</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>14</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>LEFT</Alignment>
-              <TextCode><![CDATA["电梯 " + smallScreenHeader(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802103</Id>
-                <Name><![CDATA[liftScreenLoadTitleB2]]></Name>
-                <X>358</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>轿厢人数</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802104</Id>
-                <Name><![CDATA[liftScreenLoadValueB2]]></Name>
-                <X>358</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenLoad(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802105</Id>
-                <Name><![CDATA[liftScreenCrowdTitleB2]]></Name>
-                <X>450</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text>拥挤程度</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802106</Id>
-                <Name><![CDATA[liftScreenCrowdValueB2]]></Name>
-                <X>450</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenCrowd(1)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(1)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802107</Id>
-                <Name><![CDATA[liftScreenAheadTitleB2]]></Name>
-                <X>542</X>
-                <Y>632</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-4207392</Color>
-                <Text><![CDATA[前方候梯]]></Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>11</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              </Text>
-              <Text>
-                <Id>1795510802108</Id>
-                <Name><![CDATA[liftScreenAheadValueB2]]></Name>
-                <X>542</X>
-                <Y>611</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>—</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>15</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead(1, 2)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802109</Id>
-                <Name><![CDATA[liftScreenPanel3DB2]]></Name>
-                <X>226.0</X>
-                <Y>249</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>44</Z>
-                <ZHeight>24</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>64</Width>
-                <Height>4</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-15851469</FillColor>
-                <FillMaterial>null</FillMaterial>
-              </Rectangle>
-              <Text>
-                <Id>1795510802110</Id>
-                <Name><![CDATA[liftScreenHeader3DB2]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-8460317</Color>
-                <Text>B</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenHeader(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802111</Id>
-                <Name><![CDATA[liftScreenLoad3DB2]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>58</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>轿厢 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["轿厢  " + smallScreenLoad(1)]]></TextCode></Text>
-              <Text>
-                <Id>1795510802112</Id>
-                <Name><![CDATA[liftScreenCrowd3DB2]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>52</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-15253</Color>
-                <Text>拥挤 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA["拥挤  " + smallScreenCrowd(1)]]></TextCode><ColorCode><![CDATA[smallScreenCrowdColor(1)]]></ColorCode></Text>
-              <Text>
-                <Id>1795510802113</Id>
-                <Name><![CDATA[liftScreenAhead3DB2]]></Name>
-                <X>258.0</X>
-                <Y>254</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>46</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5646593</Color>
-                <Text>前方 —</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>7</Size>
-                  <Style>0</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <TextCode><![CDATA[smallScreenAhead3D(1, 2)]]></TextCode></Text>
-              <Rectangle>
-                <Id>1795510802114</Id>
-                <Name><![CDATA[liftScreenStopLampB2]]></Name>
-                <X>474</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802115</Id>
-                <Name><![CDATA[liftScreenStopLegendB2]]></Name>
-                <X>498.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802116</Id>
-                <Name><![CDATA[liftScreenStopLamp3DB2]]></Name>
-                <X>227.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0xFFCF72) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802117</Id>
-                <Name><![CDATA[liftScreenStopLegend3DB2]]></Name>
-                <X>235.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>STOP</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenStop(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802118</Id>
-                <Name><![CDATA[liftScreenFullLampB2]]></Name>
-                <X>526</X>
-                <Y>587</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <ZHeight>0</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>48</Width>
-                <Height>18</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802119</Id>
-                <Name><![CDATA[liftScreenFullLegendB2]]></Name>
-                <X>550.0</X>
-                <Y>588</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_2D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>10</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
-              <Rectangle>
-                <Id>1795510802120</Id>
-                <Name><![CDATA[liftScreenFullLamp3DB2]]></Name>
-                <X>273.0</X>
-                <Y>253.0</Y>
-                <Label>
-                  <X>10</X>
-                  <Y>10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>61.0</Z>
-                <ZHeight>6</ZHeight>
-                <LineWidth>1</LineWidth>
-                <LineColor/>
-                <LineMaterial>null</LineMaterial>
-                <LineStyle>SOLID</LineStyle>
-                <Width>16</Width>
-                <Height>1</Height>
-                <Rotation>0.0</Rotation>
-                <FillColor>-14404020</FillColor>
-                <FillMaterial>null</FillMaterial>
-              <FillColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0xFF8790) : new java.awt.Color(0x24364C)]]></FillColorCode></Rectangle>
-              <Text>
-                <Id>1795510802121</Id>
-                <Name><![CDATA[liftScreenFullLegend3DB2]]></Name>
-                <X>281.0</X>
-                <Y>255.0</Y>
-                <Label>
-                  <X>0</X>
-                  <Y>-10</Y>
-                </Label>
-                <PublicFlag>true</PublicFlag>
-                <PresentationFlag>true</PresentationFlag>
-                <ShowLabel>false</ShowLabel>
-                <DrawMode>SHAPE_DRAW_3D</DrawMode>
-                <EmbeddedIcon>false</EmbeddedIcon>
-                <Z>64.0</Z>
-                <Rotation>0.0</Rotation>
-                <Color>-5719861</Color>
-                <Text>FULL</Text>
-                <Font>
-                  <Name>Microsoft YaHei</Name>
-                  <Size>5</Size>
-                  <Style>1</Style>
-                </Font>
-                <Alignment>CENTER</Alignment>
-              <ColorCode><![CDATA[smallScreenFull(1) ? new java.awt.Color(0x152335) : new java.awt.Color(0xA8B8CB)]]></ColorCode></Text>
               <Rectangle>
                 <Id>1795510802122</Id>
                 <Name><![CDATA[liftScreenPanelC2]]></Name>
@@ -18630,6 +16915,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802805</Id>
+                <Name><![CDATA[freightHall3]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802144</Id>
                 <Name><![CDATA[liftScreenPanelA3]]></Name>
@@ -24030,6 +22341,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802806</Id>
+                <Name><![CDATA[freightHall4]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802210</Id>
                 <Name><![CDATA[liftScreenPanelA4]]></Name>
@@ -29430,6 +27767,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802807</Id>
+                <Name><![CDATA[freightHall5]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802276</Id>
                 <Name><![CDATA[liftScreenPanelA5]]></Name>
@@ -34830,6 +33193,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802808</Id>
+                <Name><![CDATA[freightHall6]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802342</Id>
                 <Name><![CDATA[liftScreenPanelA6]]></Name>
@@ -40230,6 +38619,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802809</Id>
+                <Name><![CDATA[freightHall7]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802408</Id>
                 <Name><![CDATA[liftScreenPanelA7]]></Name>
@@ -45630,6 +44045,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802810</Id>
+                <Name><![CDATA[freightHall8]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802474</Id>
                 <Name><![CDATA[liftScreenPanelA8]]></Name>
@@ -51030,6 +49471,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802811</Id>
+                <Name><![CDATA[freightHall9]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802540</Id>
                 <Name><![CDATA[liftScreenPanelA9]]></Name>
@@ -56430,6 +54897,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802812</Id>
+                <Name><![CDATA[freightHall10]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802606</Id>
                 <Name><![CDATA[liftScreenPanelA10]]></Name>
@@ -61830,6 +60323,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802813</Id>
+                <Name><![CDATA[freightHall11]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802672</Id>
                 <Name><![CDATA[liftScreenPanelA11]]></Name>
@@ -66218,6 +64737,32 @@ resident.complete(modeledFloor, (int) Math.floor(toCampusSeconds(time()) + 1e-9)
                 <FillColor>-4207921</FillColor>
                 <FillMaterial>null</FillMaterial>
               </Rectangle>
+              <TargetLine>
+                <Id>1795510802814</Id>
+                <Name><![CDATA[freightHall12]]></Name>
+                <X>465</X>
+                <Y>270</Y>
+                <Label>
+                  <X>10</X>
+                  <Y>0</Y>
+                </Label>
+                <PublicFlag>true</PublicFlag>
+                <PresentationFlag>false</PresentationFlag>
+                <ShowLabel>false</ShowLabel>
+                <DrawMode>SHAPE_DRAW_2D3D</DrawMode>
+                <Z>0</Z>
+                <LineColor>-15301787</LineColor>
+                <Points>
+                  <Point>
+                    <X>0</X>
+                    <Y>0</Y>
+                  </Point>
+                  <Point>
+                    <X>0</X>
+                    <Y>28</Y>
+                  </Point>
+                </Points>
+              </TargetLine>
               <Rectangle>
                 <Id>1795510802738</Id>
                 <Name><![CDATA[liftScreenPanelA12]]></Name>
@@ -71567,6 +70112,8 @@ int screenTravel = -1;
 int activeLift = -1;
 boolean readPublicScreen;
 boolean changedWhileWaiting;
+boolean changedHall;
+int freightHallExit;
 double nextScreenReview;
 double waitBeforeSwitch;
 ]]></AdditionalClassCode><Generic>false</Generic>
