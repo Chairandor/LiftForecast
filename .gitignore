@@ -1,0 +1,9 @@
+# AnyLogic 运行输出和本地验证
+/planned_*.csv
+/.freight-check/
+*.alp.bak
+*.alpx.bak
+*.alp~
+*.alpx~
+/*.alp.autosave
+/*.alpx.autosave
