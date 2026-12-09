@@ -1,0 +1,28 @@
+<view class="shell settings-shell">
+  <view class="surface">
+    <text class="heading">住户资料</text>
+    <picker mode="selector" range="{{resident.groupLabels}}" value="{{resident.groupIndex}}"
+      disabled="{{!groupsReady}}" bindchange="changeGroup">
+      <view class="settings-row" hover-class="row-pressed" aria-label="年级和专业 {{resident.groupLabel}}">
+        <text class="row-title">年级和专业</text>
+        <text class="row-value">{{resident.groupLabel}} <text wx:if="{{groupsReady}}" aria-hidden="true">›</text></text>
+      </view>
+    </picker>
+    <text wx:if="{{!groupsReady}}" class="support extra">暂时无法选择年级和专业</text>
+    <text wx:if="{{resident.courseHint}}" class="support extra">{{resident.courseHint}}</text>
+  </view>
+
+  <view class="surface">
+    <button class="settings-row service-toggle" hover-class="row-pressed" bindtap="toggleService" aria-expanded="{{serviceOpen}}">
+      <text class="row-title">楼宇服务设置</text>
+      <text class="row-value">{{serviceOpen ? '收起' : '展开'}}</text>
+    </button>
+    <view wx:if="{{serviceOpen}}" class="service-fields">
+      <text class="field-label">服务地址</text>
+      <input class="endpoint" aria-label="服务地址" value="{{endpointInput}}" bindinput="updateEndpoint" />
+      <text class="support extra">如需更改，请向楼宇管理员获取地址。</text>
+      <text wx:if="{{inputError}}" class="error extra" aria-role="alert">{{inputError}}</text>
+      <button class="apply" hover-class="apply-pressed" bindtap="saveEndpoint">保存地址</button>
+    </view>
+  </view>
+</view>

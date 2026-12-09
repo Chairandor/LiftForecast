@@ -1,0 +1,88 @@
+<view class="shell">
+  <view class="departure">
+    <view class="context-row">
+      <text class="building">宿舍楼</text>
+      <button class="my-link" hover-class="my-pressed" bindtap="openSettings">我的 <text aria-hidden="true">›</text></button>
+    </view>
+
+    <view class="journey">
+      <picker mode="selector" range="{{floorOptions}}" value="{{view.floorIndex}}" bindchange="changeFloor">
+        <view class="floor-field" hover-class="picker-pressed" aria-label="出发楼层 {{view.profile.floor}} 楼">
+          <text class="floor-caption">出发楼层</text>
+          <view class="floor-value">{{view.profile.floor}}<text>楼</text><text class="disclosure" aria-hidden="true">⌄</text></view>
+        </view>
+      </picker>
+      <text class="direction-mark" aria-hidden="true">→</text>
+      <picker mode="selector" range="{{floorOptions}}" value="{{view.destinationIndex}}" bindchange="changeDestination">
+        <view class="floor-field" hover-class="picker-pressed" aria-label="目的楼层 {{view.profile.destination}} 楼">
+          <text class="floor-caption">目的楼层</text>
+          <view class="floor-value">{{view.profile.destination}}<text>楼</text><text class="disclosure" aria-hidden="true">⌄</text></view>
+        </view>
+      </picker>
+    </view>
+
+    <view wx:if="{{view.advice}}" class="journey-advice {{view.recommendedId ? 'highlight' : ''}}">
+      <text wx:if="{{view.recommendedId}}" class="advice-mark" aria-hidden="true">✓</text>
+      <text>{{view.advice}}</text>
+    </view>
+  </view>
+
+  <view class="fleet">
+    <view class="section-bar">
+      <text class="heading">电梯状态</text>
+      <text wx:if="{{view.localQueue}}" class="support">{{view.localQueue}}</text>
+    </view>
+    <view wx:if="{{view.hasFrame && !view.stale}}" class="fleet-grid">
+      <button wx:for="{{view.cars}}" wx:key="id"
+        class="lift-option {{activeCar && activeCar.id === item.id ? 'lift-selected' : ''}}"
+        data-car="{{item.id}}" bindtap="selectCar" hover-class="lift-pressed"
+        aria-label="{{item.title}} {{item.floor}} {{item.movement}} {{item.availability || (item.crowd ? item.crowd.label : '')}}"
+        aria-pressed="{{activeCar && activeCar.id === item.id}}">
+        <text class="lift-name">{{item.title}}</text>
+        <text class="lift-level">{{item.floor}}</text>
+        <text wx:if="{{item.movement}}" class="lift-motion">{{item.movement}}</text>
+        <text wx:if="{{item.availability}}" class="car-tag unavailable">{{item.availability}}</text>
+        <text wx:elif="{{item.crowd}}" class="car-tag {{item.crowd.level}}">{{item.crowd.label}}</text>
+      </button>
+    </view>
+    <view wx:if="{{activeCar && !view.stale && (activeCar.arrival || activeCar.serviceNote)}}" class="car-note">
+      <text class="note-label">{{activeCar.title}}</text>
+      <view class="note-content">
+        <text wx:if="{{activeCar.arrival}}">{{activeCar.arrival}}</text>
+        <text wx:if="{{activeCar.serviceNote}}">{{activeCar.serviceNote}}</text>
+      </view>
+    </view>
+    <view wx:if="{{activeCar && !view.stale}}" class="cabin-card">
+      <button class="cabin-toggle" hover-class="lift-pressed" bindtap="toggleCabin" aria-expanded="{{cabinOpen}}">
+        <text>{{activeCar.title}} · 轿厢画面</text>
+        <text class="cabin-action">{{cabinOpen ? '收起' : '查看'}}</text>
+      </button>
+      <view wx:if="{{cabinOpen}}" class="cabin-content">
+        <block wx:if="{{activeCar.cabin}}">
+          <cabin-view endpoint="{{endpoint}}" car="{{activeCar.id}}" frame="{{activeCar.cabin}}" />
+          <view class="cabin-summary">
+            <text>{{activeCar.cabin.people.length ? '厢内 ' + activeCar.cabin.people.length + ' 人' : '空厢'}}</text>
+            <text>{{activeCar.cabin.doorOpen ? '厢门打开' : '厢门关闭'}}</text>
+          </view>
+        </block>
+        <text wx:else class="cabin-summary">暂时看不到轿厢画面</text>
+      </view>
+    </view>
+    <view wx:if="{{!view.hasFrame || view.stale}}" class="surface unavailable-panel">
+      <text>{{loading ? '正在查看电梯状态…' : '暂时看不到电梯状态'}}</text>
+      <button wx:if="{{!loading}}" class="retry" hover-class="lift-pressed" bindtap="restart">刷新</button>
+    </view>
+  </view>
+
+  <view wx:if="{{view.nextPeak || view.busyNow}}" class="surface peak-card">
+    <view class="section-bar">
+      <text class="heading">高峰提醒</text>
+      <text wx:if="{{view.busyNow}}" class="peak-badge">现在可能较忙</text>
+    </view>
+    <view wx:if="{{view.nextPeak}}" class="peak-window">
+      <text class="peak-label">{{view.nextPeak.day}}预计较忙</text>
+      <text class="peak-time">{{view.nextPeak.timeRange}}</text>
+    </view>
+    <text wx:if="{{view.busyNow && !view.nextPeak}}" class="peak-hint">时间允许的话，可以晚一点出门。</text>
+  </view>
+</view>

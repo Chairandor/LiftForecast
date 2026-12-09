@@ -7,3 +7,5 @@
 *.alpx~
 /*.alp.autosave
 /*.alpx.autosave
+/.lift_mobile/
+/miniprogram/project.private.config.json

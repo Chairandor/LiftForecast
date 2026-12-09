@@ -1,0 +1,11 @@
+<view class="stage">
+  <canvas id="cabin-canvas" type="webgl" class="cabin-canvas {{status === 'ready' ? '' : 'cabin-canvas-pending'}}" aria-hidden="true"></canvas>
+  <view wx:if="{{status !== 'ready'}}" class="cabin-message">
+    <text wx:if="{{status === 'loading'}}">正在打开轿厢画面…</text>
+    <text wx:elif="{{status === 'unsupported'}}">当前设备暂时无法显示轿厢画面</text>
+    <block wx:else>
+      <text>暂时看不到轿厢画面</text>
+      <button class="cabin-retry" bindtap="loadScene">重试</button>
+    </block>
+  </view>
+</view>
