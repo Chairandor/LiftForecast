@@ -27,6 +27,17 @@
     </view>
   </view>
 
+  <view wx:if="{{view.journeyOptions.length}}" class="surface journey-options">
+    <text class="heading">预计用时</text>
+    <view wx:for="{{view.journeyOptions}}" wx:key="id" class="journey-option">
+      <text class="journey-mode">{{item.title}}</text>
+      <view wx:if="{{item.total}}" class="journey-time">
+        <text>{{item.total}}</text><text wx:if="{{item.wait}}" class="journey-wait">{{item.wait}}</text>
+      </view>
+      <text wx:else class="journey-unavailable">{{item.status}}</text>
+    </view>
+  </view>
+
   <view class="fleet">
     <view class="section-bar">
       <text class="heading">电梯状态</text>

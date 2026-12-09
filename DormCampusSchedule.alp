@@ -133,6 +133,7 @@ private static final class DormTrip {
     final boolean leisure;
     final int classStartSecond;
     int phoneSuggestion = -1;
+    int phoneStairBank = -1;
 
     DormTrip(int due, int from, int to, DemandGroup population, String person, String course, boolean freight, int stairBank, int classStartSecond) {
         this(due, from, to, population, person, course, freight, stairBank, false, classStartSecond);
@@ -647,6 +648,11 @@ private int currentPassengerAssignment(Student student) {
 
 private void enterPublicRoute(Student student) {
     int phoneChoice = departurePhoneChoice(student);
+    if (phoneChoice == TRAVEL_STAIRS) {
+        student.screenTravel = TRAVEL_STAIRS;
+        prepareScreenStairs(student);
+        return;
+    }
     if (student.originFloor >= 2) {
         student.screenTravel = smallScreenDecisions
             ? chooseAtPassengerSmallScreens(student)
@@ -1270,6 +1276,7 @@ private String runtimeMode() {
 private static final int PHONE_FORECAST_STEP = 15 * 60;
 private boolean phoneDecisions = false;
 private int phoneReads;
+private int phoneStairDepartures;
 private int phoneDeferrals;
 private long lastPhonePublishNanos = Long.MIN_VALUE;
 private boolean phonePublishFailed;
@@ -1470,14 +1477,349 @@ private static int phoneRecommendedLift(LiftScreenFrame frame, int from, boolean
     return choice;
 }
 
-private boolean departsForFreightHall(DormTrip trip, int campusNow) {
-    boolean freightAllowed = freightTripAllowed(serviceWeekday, campusNow, trip.fromFloor, trip.toFloor);
-    if (phoneDecisions) {
-        phoneReads++;
-        trip.phoneSuggestion = phoneRecommendedLift(getLiftScreenFrame(), trip.fromFloor,
-            trip.toFloor > trip.fromFloor, !freightAllowed);
+
+private static final double PHONE_SECONDS_PER_FLOOR = 4.0;
+private static final double PHONE_MIN_STOP_SECONDS = 7.0;
+private static final double PHONE_STAIR_TIE_SECONDS = 8.0;
+private static final double PHONE_PREDICTION_HORIZON = 15 * 60.0;
+private static final PhoneRider PHONE_AVERAGE_RIDER = new PhoneRider(0, 65.0, Math.PI * 0.455 * 0.455 / 4.0);
+
+private record PhoneRider(int destination, double kg, double area) {
+    PhoneRider(Student student) {
+        this(student.destinationFloor + 1, student.bodyKg, student.bodyArea);
     }
-    return trip.phoneSuggestion >= 0 ? trip.phoneSuggestion == 2 : trip.freight && freightAllowed;
+}
+
+private record PhoneTime(double total, double waitSeconds) {}
+private record PhoneJourney(PhoneTime[] modes, int recommended, int stairBank) {}
+
+private record PhoneCarStart(int index, int floor, int direction, int target, double firstArrival,
+        boolean boardingStarted, double remainingStop, int capacity, double kgLimit, double areaLimit,
+        java.util.List<PhoneRider> riders) {}
+
+private static final class PhoneCar {
+    final PhoneCarStart start;
+    final java.util.List<PhoneRider> riders;
+    final CabinLoad load;
+    final double walkToHall;
+    final double walkFromHall;
+    int floor, direction, target;
+    double eventTime;
+    boolean firstEvent = true;
+
+    PhoneCar(PhoneCarStart start, double walkToHall, double walkFromHall) {
+        this.start = start;
+        riders = new java.util.ArrayList<>();
+        load = new CabinLoad(start.kgLimit(), start.areaLimit());
+        for (PhoneRider rider : start.riders()) board(rider);
+        this.walkToHall = walkToHall;
+        this.walkFromHall = walkFromHall;
+        floor = start.floor();
+        direction = start.direction();
+        target = start.target();
+        eventTime = start.firstArrival();
+    }
+
+    boolean fits(PhoneRider rider) {
+        return riders.size() < start.capacity() && load.fits(rider.kg(), rider.area());
+    }
+
+    void board(PhoneRider rider) {
+        riders.add(rider);
+        load.kg += rider.kg();
+        load.area += rider.area();
+    }
+
+    int unload() {
+        int count = 0;
+        for (java.util.Iterator<PhoneRider> it = riders.iterator(); it.hasNext();) {
+            PhoneRider rider = it.next();
+            if (rider.destination() != floor) continue;
+            it.remove();
+            load.kg -= rider.kg();
+            load.area -= rider.area();
+            count++;
+        }
+        return count;
+    }
+}
+
+private static final class PhoneTraffic {
+    final PhoneCarStart[] cars = new PhoneCarStart[3];
+    final java.util.List<java.util.List<PhoneRider>> passenger = new java.util.ArrayList<>(13);
+    final java.util.List<java.util.List<PhoneRider>> freight = new java.util.ArrayList<>(13);
+    final PhoneJourney[][] journeys = new PhoneJourney[13][13];
+
+    PhoneTraffic() {
+        for (int floor = 0; floor <= 12; floor++) {
+            passenger.add(new java.util.ArrayList<>());
+            freight.add(new java.util.ArrayList<>());
+        }
+    }
+}
+
+private LiftScreenFrame phoneTrafficFrame;
+private PhoneTraffic cachedPhoneTraffic;
+
+private PhoneTraffic phoneTraffic(LiftScreenFrame frame) {
+    if (frame == phoneTrafficFrame) return cachedPhoneTraffic;
+    PhoneTraffic traffic = new PhoneTraffic();
+    java.util.Set<Student> alreadyBoarding = new java.util.HashSet<>();
+    for (int index = 0; index < 3; index++) {
+        LiftScreenCar observed = frame.car(index);
+        if (observed.capacity <= 0 || observed.state == ElevatorState.FAILED) continue;
+        LiftDispatch control = liftDispatch[index];
+        java.util.List<PhoneRider> riders = new java.util.ArrayList<>();
+        for (Agent agent : managedLift(index).getPeds()) {
+            if (agent instanceof Student student && alreadyBoarding.add(student)) riders.add(new PhoneRider(student));
+        }
+        for (Student student : control.boarding) {
+            if (alreadyBoarding.add(student)) riders.add(new PhoneRider(student));
+        }
+        int floor = observed.floor > 0 ? observed.floor : control.departureFloor;
+        int target = control.targetFloor > 0 ? control.targetFloor : control.stopFloor;
+        if (floor < 1) floor = target;
+        if (floor < 1) continue;
+        double firstArrival = control.targetFloor > 0
+            ? Math.max(0, control.expectedArrival - frame.campusSecond) : 0;
+        int direction = control.boardingDirection != 0 ? control.boardingDirection : control.direction;
+        traffic.cars[index] = new PhoneCarStart(index, floor, direction, target, firstArrival,
+            control.phase == StopPhase.BOARD, Math.max(0, toCampusSeconds(control.earliestDeparture - time())),
+            observed.capacity, observed.kgLimit, observed.areaLimit, riders);
+    }
+    for (Student student : screenWaiting) {
+        if (student.boardedAt >= 0 || alreadyBoarding.contains(student)) continue;
+        (student.activeLift == 2 ? traffic.freight : traffic.passenger)
+            .get(student.originFloor + 1).add(new PhoneRider(student));
+    }
+    cachedPhoneTraffic = traffic;
+    phoneTrafficFrame = frame;
+    return traffic;
+}
+
+private static LiftCalls phoneCalls(PhoneCar car, java.util.List<java.util.List<PhoneRider>> queue,
+        double time, double closesAt, int from, int to, boolean requested) {
+    LiftCalls calls = new LiftCalls();
+    for (PhoneRider rider : car.riders) calls.drop[rider.destination()] = true;
+    if (time < closesAt) {
+        for (int floor = 1; floor <= 12; floor++) {
+            for (PhoneRider rider : queue.get(floor)) {
+                (rider.destination() > floor ? calls.up : calls.down)[floor] = true;
+            }
+        }
+        if (requested) (to > from ? calls.up : calls.down)[from] = true;
+    }
+    return calls;
+}
+
+private static void schedulePhoneStop(PhoneCar car, java.util.List<java.util.List<PhoneRider>> queue,
+        double time, double closesAt, int from, int to, boolean looking, boolean justServed) {
+    boolean requested = looking && time >= car.walkToHall;
+    LiftCalls calls = phoneCalls(car, queue, time, closesAt, from, to, requested);
+    int floor = car.floor;
+    boolean canLoadHere = time < closesAt && (requested && floor == from && car.fits(PHONE_AVERAGE_RIDER)
+        || queue.get(floor).stream().anyMatch(car::fits));
+    if (!justServed && (calls.drop[floor] || canLoadHere)) {
+        car.target = floor;
+        car.eventTime = time;
+        return;
+    }
+    car.target = calls.next(floor, car.direction);
+    if (car.target > 0) {
+        car.direction = Integer.signum(car.target - floor);
+        car.eventTime = time + Math.abs(car.target - floor) * PHONE_SECONDS_PER_FLOOR;
+    } else if (canLoadHere) {
+        car.direction = 0;
+        car.target = floor;
+        car.eventTime = time + 1.0;
+    } else {
+        if (car.riders.isEmpty()) car.direction = 0;
+        car.eventTime = looking && time < car.walkToHall && car.walkToHall < closesAt
+            ? car.walkToHall : Double.POSITIVE_INFINITY;
+    }
+}
+
+private static int phoneBoardingDirection(PhoneCar car, LiftCalls calls) {
+    int floor = car.floor;
+    if (car.direction == 0) {
+        if (calls.up[floor]) return 1;
+        return calls.down[floor] ? -1 : 0;
+    }
+    boolean oppositeOnly = car.direction > 0 ? calls.down[floor] && !calls.up[floor]
+        : calls.up[floor] && !calls.down[floor];
+    return oppositeOnly && !calls.continues(floor, car.direction) ? -car.direction : car.direction;
+}
+
+private static double phoneRideSeconds(PhoneCar car, int from, int to) {
+    int low = Math.min(from, to), high = Math.max(from, to);
+    boolean[] stops = new boolean[13];
+    for (PhoneRider rider : car.riders) stops[rider.destination()] = true;
+    double seconds = (high - low) * PHONE_SECONDS_PER_FLOOR + 1.0;
+    for (int floor = low + 1; floor < high; floor++) {
+        if (stops[floor]) seconds += PHONE_MIN_STOP_SECONDS;
+    }
+    return seconds;
+}
+
+private static void predictPhoneGroup(PhoneCar[] cars, java.util.List<java.util.List<PhoneRider>> waiting,
+        int from, int to, double closesAt, PhoneTime[] result) {
+    java.util.List<java.util.List<PhoneRider>> queue = new java.util.ArrayList<>(13);
+    for (java.util.List<PhoneRider> floor : waiting) queue.add(new java.util.ArrayList<>(floor));
+    for (int step = 0; step < 320; step++) {
+        boolean unfinished = false;
+        PhoneCar next = null;
+        for (PhoneCar car : cars) {
+            unfinished |= result[car.start.index()] == null;
+            if (next == null || car.eventTime < next.eventTime) next = car;
+        }
+        if (!unfinished || next == null || next.eventTime > PHONE_PREDICTION_HORIZON) return;
+        PhoneCar car = next;
+        int index = car.start.index();
+        double time = car.eventTime;
+        boolean looking = result[index] == null;
+        if (car.target == 0) {
+            car.firstEvent = false;
+            schedulePhoneStop(car, queue, time, closesAt, from, to, looking, false);
+            continue;
+        }
+        car.floor = car.target;
+        boolean finishExistingBoarding = car.firstEvent && car.start.boardingStarted();
+        car.firstEvent = false;
+        if (finishExistingBoarding) {
+            schedulePhoneStop(car, queue, time + car.start.remainingStop(), closesAt, from, to, looking, true);
+            continue;
+        }
+        int alighted = car.unload();
+        java.util.List<PhoneRider> local = queue.get(car.floor);
+        boolean hasCall = car.floor == from && looking;
+        // A resident may reach this lobby while an already scheduled stop is still open.
+        boolean requestReady = hasCall && car.walkToHall <= time
+            + (alighted > 0 || !local.isEmpty() ? PHONE_MIN_STOP_SECONDS : 0);
+        LiftCalls calls = phoneCalls(car, queue, time, closesAt, from, to, requestReady);
+        int service = phoneBoardingDirection(car, calls);
+        int boarded = 0;
+        if (time < closesAt && service != 0) {
+            for (java.util.Iterator<PhoneRider> it = local.iterator(); it.hasNext();) {
+                PhoneRider rider = it.next();
+                if (Integer.signum(rider.destination() - car.floor) != service || !car.fits(rider)) continue;
+                car.board(rider);
+                it.remove();
+                boarded++;
+            }
+        }
+        double boardTime = Math.max(car.walkToHall, time + alighted + boarded);
+        boolean canBoard = requestReady && boardTime < closesAt
+            && service == Integer.signum(to - from) && car.fits(PHONE_AVERAGE_RIDER);
+        double dwell = alighted + boarded > 0 || canBoard
+            ? Math.max(PHONE_MIN_STOP_SECONDS, 2.0 + alighted + boarded) : 0;
+        if (canBoard) {
+            double depart = Math.max(time + dwell, boardTime + 1.0);
+            result[index] = new PhoneTime(depart + phoneRideSeconds(car, from, to) + car.walkFromHall,
+                boardTime - car.walkToHall);
+        }
+        if (service != 0) car.direction = service;
+        schedulePhoneStop(car, queue, time + dwell, closesAt, from, to, !canBoard && looking, true);
+    }
+}
+
+private double phoneWalkSeconds(double x, double y, TargetLine target) {
+    return getScale().toLengthUnits(Math.hypot(target.getX() - x, target.getY() - y), LengthUnits.METER)
+        / CAMPUS_WALK_SPEED_MPS;
+}
+
+private PhoneJourney phoneJourney(LiftScreenFrame frame, int from, int to) {
+    PhoneTraffic traffic = phoneTraffic(frame);
+    PhoneJourney prior = traffic.journeys[from][to];
+    if (prior != null) return prior;
+    int origin = from - 1, destination = to - 1;
+    TargetLine start = from == 2 ? exitLines[origin] : entryLines[origin];
+    TargetLine end = exitLines[destination];
+    PhoneTime[] modes = new PhoneTime[4];
+    java.util.List<PhoneCar> passengerCars = new java.util.ArrayList<>(2);
+    for (int index = 0; index < 3; index++) {
+        PhoneCarStart car = traffic.cars[index];
+        if (car == null) continue;
+        if (index == 2 && !freightTripAllowed(serviceWeekday, frame.campusSecond, from, to)) continue;
+        Elevator<?> lift = managedLift(index);
+        double a = phoneWalkSeconds(lift.getX(), lift.getY(), start);
+        double b = phoneWalkSeconds(lift.getX(), lift.getY(), end);
+        PhoneCar prediction = new PhoneCar(car, a, b);
+        if (index == 2) {
+            predictPhoneGroup(new PhoneCar[]{prediction}, traffic.freight, from, to,
+                FREIGHT_CLOSE - frame.campusSecond, modes);
+        } else {
+            passengerCars.add(prediction);
+        }
+    }
+    predictPhoneGroup(passengerCars.toArray(new PhoneCar[0]), traffic.passenger, from, to,
+        Double.POSITIVE_INFINITY, modes);
+
+    boolean up = to > from;
+    int bank = 0;
+    double stairTime = Double.POSITIVE_INFINITY;
+    for (int candidate = 0; candidate < 2; candidate++) {
+        TargetLine stairStart = (up ? stairBottoms : stairExits)[origin][candidate];
+        TargetLine stairEnd = (up ? stairExits : stairBottoms)[destination][candidate];
+        double seconds = phoneWalkSeconds(stairStart.getX(), stairStart.getY(), start)
+            + Math.abs(to - from) * (up ? 20.0 : 15.0)
+            + phoneWalkSeconds(stairEnd.getX(), stairEnd.getY(), end);
+        if (seconds < stairTime) {
+            bank = candidate;
+            stairTime = seconds;
+        }
+    }
+    modes[TRAVEL_STAIRS] = new PhoneTime(stairTime, 0);
+    int best = TRAVEL_STAIRS;
+    double tolerance = Math.abs(to - from) <= 2 ? PHONE_STAIR_TIE_SECONDS : 0;
+    for (int i = 0; i < 3; i++) {
+        if (modes[i] == null) continue;
+        if (modes[i].total() + (best == TRAVEL_STAIRS ? tolerance : 0) < modes[best].total()) best = i;
+    }
+    PhoneJourney journey = new PhoneJourney(modes, best, bank);
+    traffic.journeys[from][to] = journey;
+    return journey;
+}
+
+private void choosePhoneDeparture(DormTrip trip) {
+    if (!phoneDecisions) return;
+    phoneReads++;
+    PhoneJourney journey = phoneJourney(getLiftScreenFrame(), trip.fromFloor, trip.toFloor);
+    trip.phoneSuggestion = journey.recommended();
+    if (trip.phoneSuggestion == TRAVEL_STAIRS) {
+        phoneStairDepartures++;
+        trip.phoneStairBank = journey.stairBank();
+    }
+}
+
+private TargetLine departureWalkTarget(Student student) {
+    if (student.phoneSuggestion != TRAVEL_STAIRS) return passengerHallLines[student.originFloor];
+    return (student.destinationFloor > student.originFloor ? stairBottoms : stairExits)
+        [student.originFloor][student.stairBank];
+}
+
+private void appendPhoneJourneys(StringBuilder json, LiftScreenFrame frame, int from) {
+    json.append(",\"journeys\":[");
+    for (int to = 1; to <= 12; to++) {
+        if (to > 1) json.append(',');
+        if (from == to) {
+            json.append("null");
+            continue;
+        }
+        PhoneJourney journey = phoneJourney(frame, from, to);
+        json.append('[').append(journey.recommended());
+        for (PhoneTime option : journey.modes()) {
+            if (option == null) json.append(",null");
+            else json.append(",[").append(Math.round(option.total())).append(',')
+                .append(Math.round(option.waitSeconds())).append(']');
+        }
+        json.append(']');
+    }
+    json.append(']');
+}
+
+private boolean departsForFreightHall(DormTrip trip, int campusNow) {
+    return freightTripAllowed(serviceWeekday, campusNow, trip.fromFloor, trip.toFloor)
+        && (trip.phoneSuggestion >= 0 ? trip.phoneSuggestion == 2 : trip.freight);
 }
 
 private int departurePhoneChoice(Student student) {
@@ -1490,7 +1832,8 @@ private String phoneStatus() {
 }
 
 private String phoneStatusDetails() {
-    return "出门前看手机 " + phoneReads + " 人次   ·   高峰延后外出 " + phoneDeferrals + " 人次";
+    return "看手机 " + phoneReads + " 人次   ·   选楼梯 " + phoneStairDepartures
+        + " 人次   ·   延后外出 " + phoneDeferrals + " 人次";
 }
 
 private void publishPhoneFrame() {
@@ -1544,6 +1887,7 @@ private String phoneFrameJson() {
         .append(",\"weekday\":").append(phoneJsonString(weekdayLabel)).append(",\"campusSecond\":").append(now)
         .append(",\"phoneInfluence\":").append(phoneDecisions).append(",\"freightOpen\":").append(frame.freightOpen)
         .append(",\"phoneReads\":").append(phoneReads).append(",\"phoneDeferrals\":").append(phoneDeferrals)
+        .append(",\"phoneStairDepartures\":").append(phoneStairDepartures)
         .append(",\"currentPeak\":");
     PhonePeak current = null, next = null;
     for (PhonePeak peak : phoneForecast.peaks) {
@@ -1589,7 +1933,9 @@ private String phoneFrameJson() {
             json.append("{\"stopsBefore\":").append(approach.stopsBefore).append(",\"peopleAhead\":")
                 .append(approach.peopleAhead).append(",\"atFloor\":").append(approach.atFloor).append('}');
         }
-        json.append("]}");
+        json.append(']');
+        appendPhoneJourneys(json, frame, floor);
+        json.append('}');
     }
     return json.append("]}").toString();
 }
@@ -1659,6 +2005,8 @@ private enum StopPhase { NONE, ALIGHT, BOARD }
 
 private static final class LiftDispatch {
     int direction;
+    int departureFloor;
+    double expectedArrival;
     int targetFloor;
     int stopFloor;
     int boardingDirection;
@@ -1834,6 +2182,8 @@ private void advanceLift(int index) {
     int next = calls.next(floor, control.direction);
     if (next > 0) {
         control.direction = Integer.signum(next - floor);
+        control.departureFloor = floor;
+        control.expectedArrival = toCampusSeconds(time()) + Math.abs(next - floor) * PHONE_SECONDS_PER_FLOOR;
         control.targetFloor = next;
         car.moveTo(floors[next - 1]);
     } else if (car.getPeds().isEmpty()) {
@@ -4113,9 +4463,9 @@ transportedCount++;]]></Body>
     student.majorGroup = trip.major;
     student.yearOfStudy = trip.year;
     student.courseSlot = trip.course;
-    student.stairBank = trip.stairBank;
+    student.stairBank = trip.phoneSuggestion < 0 ? trip.stairBank : trip.phoneStairBank;
     student.phoneSuggestion = trip.phoneSuggestion;
-    student.plannedTravel = trip.stairBank >= 0 ? TRAVEL_STAIRS : (trip.freight ? 2 : 0);
+    student.plannedTravel = student.stairBank >= 0 ? TRAVEL_STAIRS : (trip.freight ? 2 : 0);
 }
 return student.plannedOrigin == 1 ? exitLines[1] : entryLines[student.plannedOrigin];]]></Body>
           </Function>
@@ -4201,7 +4551,8 @@ for (ResidentState resident : residents.values()) {
     if (resident.phoneDeferred) phoneDeferrals++;
     if (trip == null) continue;
     if (!trip.leisure) nextTrip++;
-    if (trip.stairBank >= 0) {
+    choosePhoneDeparture(trip);
+    if (trip.stairBank >= 0 && trip.phoneSuggestion < 0) {
         pendingStairs.addLast(trip);
         arrivalsStairs.inject();
     } else if (departsForFreightHall(trip, campusNow)) {
@@ -5430,7 +5781,7 @@ recordTripCompletion(student, classStartSecond);]]></Body>
               </Parameter>
               <Parameter>
                 <Name><![CDATA[locationLine]]></Name>
-                <Value Class="CodeValue"><Code><![CDATA[passengerHallLines[ped.originFloor]]]></Code></Value></Parameter>
+                <Value Class="CodeValue"><Code><![CDATA[departureWalkTarget(ped)]]></Code></Value></Parameter>
               <Parameter>
                 <Name><![CDATA[locationX]]></Name>
               </Parameter>

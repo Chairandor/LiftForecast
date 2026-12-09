@@ -83,9 +83,10 @@ Page({
   },
 
   present() {
-    const view = viewState(this.frame, this.profile)
+    const view = viewState(this.frame, this.profile, this.data.view.journeyAdvice)
+    const activeId = this.data.activeCar && this.data.activeCar.id
     const activeCar = view.cars.find(car => car.id === (this.selectedCar || view.recommendedId))
-      || view.cars[0]
+      || view.cars.find(car => car.id === activeId) || view.cars[0]
     this.setData({view, activeCar: activeCar || null})
   },
 

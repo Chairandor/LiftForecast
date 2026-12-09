@@ -48,6 +48,21 @@
 .journey-advice.highlight { padding: 0 11px; border-radius: 10px; background: #243e64; color: #fff; }
 .advice-mark { color: #c7e3ff; font-size: 16px; }
 
+.journey-options .heading { display: block; margin-bottom: 9px; }
+.journey-option {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 8px;
+  border-bottom: 1px solid #e5edf7;
+}
+.journey-option:last-child { border-bottom: 0; }
+.journey-mode { color: var(--ink); font-weight: 600; }
+.journey-time { color: var(--ink); font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
+.journey-wait, .journey-unavailable { color: var(--muted); font-size: 13px; font-weight: 400; }
+
 .fleet { margin-bottom: 18px; }
 .section-bar > .support { text-align: right; }
 .fleet-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; margin-top: 11px; }
