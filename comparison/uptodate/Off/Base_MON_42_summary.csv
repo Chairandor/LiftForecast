@@ -1,0 +1,2 @@
+sim_s,boarded,transported,stairs,waiting,wait_s,ride_s,finished,travel_s,class_finished,late,peak_queue,peak_s,peak_clear_s,large_enabled,small_enabled,phone_enabled,large_reads,large_reviews,large_switches,small_passenger_reads,small_freight_reads,phone_reads,phone_stairs,phone_deferrals
+18000.0,2855,2855,4,0,1068035.7600152367,193407.46891121718,2859,1684761.1199332778,537,167,76,63855.6,72330.0,false,false,false,0,0,0,0,0,0,0,0

@@ -1,0 +1,48 @@
+{
+  "source_commit": "a4ec09ccd29c48baee47b8a745217f01018d8ab8",
+  "settings": {
+    "Off": [
+      "Base",
+      false,
+      false,
+      false
+    ],
+    "Screens": [
+      "Base",
+      true,
+      true,
+      false
+    ],
+    "Phone": [
+      "Base",
+      false,
+      false,
+      true
+    ],
+    "Base": [
+      "Base",
+      true,
+      true,
+      true
+    ],
+    "Parity": [
+      "Parity",
+      true,
+      true,
+      true
+    ],
+    "Zone": [
+      "Zone",
+      true,
+      true,
+      true
+    ]
+  },
+  "input_sha256": {
+    "scenario.csv": "928437bc6d0d69ce40049f4697f9e18f303ade97b4675a999dd51b5d43a63f85",
+    "periods.csv": "480347bf5940d07b00ac9f11740372931b39b6641b35d08f3e156dbfc4962f5a",
+    "residence.csv": "ed0c0270ba773d5205a85f2cb7104f689129913594fdfea3c0289f3b29faea49",
+    "timetable.csv": "29ea28ae953581735b26e140777a07b38d2ed08a464e89131e964420a2c700bd",
+    "3d/liftforecast-resident.dae": "e186c987b02c31e7d421dababcd01868ec0bf3fd12e810cada1a5454314a44e5"
+  }
+}

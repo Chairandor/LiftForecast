@@ -1,0 +1,4 @@
+﻿strategy,completed,A,B,C,stairs,mean_door_to_door_s,p95_door_to_door_s,class_finished,late,late_pct
+Base,2863,998,1008,304,553,324.8728,728.64,537,16,2.9795
+Parity,2855,870,986,321,678,352.8805,972.96,537,70,13.0354
+Zone,2885,1120,796,354,615,355.9627,1094.4,537,76,14.1527

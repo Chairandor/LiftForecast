@@ -1,0 +1,28 @@
+page {
+  --navy: #101f38;
+  --navy-soft: #203956;
+  --on-navy: #ffffff;
+  --on-navy-muted: #c0d2e9;
+  --surface: #ffffff;
+  --ink: #142843;
+  --muted: #4d6381;
+  --line: #ccd9e9;
+  --blue: #165cba;
+  --blue-strong: #104782;
+  --blue-wash: #eff5fd;
+  --danger: #8b312d;
+  background: #edf3fa;
+  color: #142843;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 15px;
+}
+
+button::after { border: 0; }
+.shell { box-sizing: border-box; max-width: 640px; margin: 0 auto; padding: 0 16px calc(26px + env(safe-area-inset-bottom)); }
+.surface { box-sizing: border-box; margin-bottom: 14px; padding: 15px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.heading { color: var(--ink); font-size: 17px; font-weight: 700; line-height: 1.35; }
+.support { color: var(--muted); font-size: 13px; line-height: 1.45; }
+
+@media (min-width: 700px) {
+  .shell { padding-left: 24px; padding-right: 24px; }
+}

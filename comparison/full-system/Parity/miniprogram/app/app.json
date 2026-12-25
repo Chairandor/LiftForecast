@@ -1,0 +1,12 @@
+{
+  "pages": [
+    "pages/home/index",
+    "pages/settings/index"
+  ],
+  "window": {
+    "navigationBarTitleText": "梯先知",
+    "navigationBarBackgroundColor": "#101F38",
+    "navigationBarTextStyle": "white",
+    "backgroundColor": "#EDF3FA"
+  }
+}
